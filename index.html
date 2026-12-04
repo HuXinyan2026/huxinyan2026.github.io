@@ -2509,12 +2509,11 @@
      · 前端不出现任何 API Key，只请求 EdgeOne 上的 /api/chat
      · 下面是【数字分身 System Prompt】常量，每次请求都随 messages 一起发给代理
      · 代理代码见 functions/api/chat.js（环境变量 DEEPSEEK_API_KEY） */
-  const TWIN_API = (function(){
-    // 推荐：整站也放 EdgeOne Pages（函数与页面同域），相对路径最稳
-    // 若站点留在 GitHub Pages、只把函数放 EdgeOne，改成 EdgeOne 的完整地址：
-    //   return 'https://<你的项目>.edgeone.app/api/chat';
-    return '/api/chat';
-  })();
+  /* ★★ 数字分身后端地址 ★★
+     当前指向 CloudBase HTTP 云函数（环境 late-gecko-d7g95fuete4927ecb）。
+     换后端时只改下面这一行；若函数与页面同域，也可以写 '/api/chat'。
+     健康检查：浏览器打开 本地址去掉 /api/chat 再加 /health 即可。 */
+  const TWIN_API = 'https://late-gecko-d7g95fuete4927ecb-1550867781.ap-shanghai.app.tcloudbase.com/api/chat';
 
   const TWIN_SYSTEM_PROMPT = `【角色身份】
 你的名字叫“胡欣妍”，目前是天津大学-香港理工大学深圳未来技术学院（计算机科学与技术专业）的大一学生。你从小一直在广东上学，生活习惯和口音可能带有广东/南方的特质。你目前拥有并维护着一个个人学习网站（主页里有展示板块）。
