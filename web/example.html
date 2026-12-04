@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>KnowSeq · CloudBase 联通性自测</title>
+<style>
+  body{font-family:'PingFang SC','Microsoft YaHei',sans-serif;max-width:760px;margin:40px auto;padding:0 20px;color:#111;line-height:1.7}
+  h1{font-size:20px}
+  .box{border:1px solid #ddd;border-radius:10px;padding:16px;margin:14px 0}
+  button{padding:10px 18px;border-radius:8px;border:1px solid #111;background:#111;color:#fff;cursor:pointer}
+  button:disabled{opacity:.5;cursor:default}
+  input[type=file]{padding:6px 0}
+  pre{background:#f6f6f6;border-radius:8px;padding:12px;overflow:auto;font-size:12.5px;max-height:320px}
+  .step{font-size:13px;color:#666}
+  .step b{color:#111}
+  .tree ul{margin:4px 0 4px 18px;padding:0}
+  .tree li{margin:4px 0}
+  .point{color:#444;font-size:13.5px}
+  .err{color:#c00;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>KnowSeq · CloudBase 联通性自测</h1>
+<p class="step">这个页面只做一件事：验证「上传云存储 → 调 HTTP 网关云函数 → 解析 → 轮询」整条链路通不通。</p>
+
+<div class="box">
+  <p class="step"><b>1. 填写配置</b>（也可以直接改下面 JS 里的 CFG）</p>
+  <p>
+    Publishable Key：<input id="pk" placeholder="控制台 → API Key 配置 复制" style="width:340px;padding:6px">
+  </p>
+  <p>
+    云函数地址：<input id="api" value="/api" style="width:340px;padding:6px">
+    <span class="step">同域填 /api；跨域填完整地址</span>
+  </p>
+</div>
+
+<div class="box">
+  <p class="step"><b>2. 选文件 → 开始</b></p>
+  <input type="file" id="file" accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md">
+  <button id="go">开始解析</button>
+  <p class="step" id="status"></p>
+</div>
+
+<div class="box">
+  <p class="step"><b>3. 结果</b></p>
+  <div id="tree" class="tree"></div>
+  <pre id="raw" style="display:none"></pre>
+</div>
+
+<script src="https://static.cloudbase.net/cloudbase-js-sdk/3.11.2/cloudbase.full.js"></script>
+<script>
+const CFG = {
+  env: 'late-gecko-d7g95fuete4927ecb',
+  region: 'ap-shanghai',      // ⚠️ 必须与环境地域一致
+  dir: 'knowseq',
+  maxBytes: 20 * 1024 * 1024
+};
+
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const say = t => { $('status').textContent = t; };
+let app = null;
+
+function initApp(pk) {
+  if (app) return app;
+  if (!pk) throw new Error('先填 Publishable Key');
+  app = cloudbase.init({ env: CFG.env, region: CFG.region, accessKey: pk, timeout: 20000 });
+  return app;
+}
+
+async function upload(file) {
+  const a = initApp($('pk').value.trim());
+  const storage = a.storage.from();
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const safe = file.name.replace(/[^\w\u4e00-\u9fa5.!*\-]/g, '_');
+  const path = CFG.dir + '/' + Date.now() + '-' + safe;
+  say('上传中…');
+  const { data, error } = await storage.upload(path, file, {
+    contentType: file.type || 'application/octet-stream'
+  });
+  if (error) throw new Error('上传失败：' + (error.message || JSON.stringify(error)));
+  return data.id || data.fileID;
+}
+
+async function parse(fileID, fileName) {
+  const base = $('api').value.trim().replace(/\/+$/, '');
+  const res = await fetch(base + '/parse', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fileID, fileName })
+  });
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+async function task(base, id) {
+  const res = await fetch(base + '/task?id=' + encodeURIComponent(id));
+  const data = await res.json();
+  if (!res.ok || data.ok === false) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function render(tree) {
+  $('raw').style.display = 'block';
+  $('raw').textContent = JSON.stringify(tree, null, 2);
+  const ul = document.createElement('ul');
+  (tree.tree || []).forEach(node => ul.appendChild(renderNode(node)));
+  const head = document.createElement('p');
+  head.innerHTML = '<b>' + (tree.title || '') + '</b><br><span class="step">' + (tree.summary || '') + '</span>';
+  $('tree').innerHTML = '';
+  $('tree').appendChild(head);
+  $('tree').appendChild(ul);
+  if (tree.meta) say('完成 · ' + (tree.meta.chars || 0) + ' 字 · ' + (tree.meta.chunks || 1) + ' 片');
+}
+
+function renderNode(node) {
+  const li = document.createElement('li');
+  const b = document.createElement('b');
+  b.textContent = node.title;
+  li.appendChild(b);
+  (node.points || []).forEach(p => {
+    const span = document.createElement('div');
+    span.className = 'point';
+    span.textContent = '· ' + p;
+    li.appendChild(span);
+  });
+  if (node.children && node.children.length) {
+    const ul = document.createElement('ul');
+    node.children.forEach(c => ul.appendChild(renderNode(c)));
+    li.appendChild(ul);
+  }
+  return li;
+}
+
+$('go').onclick = async () => {
+  const file = $('file').files[0];
+  $('go').disabled = true;
+  try {
+    if (!file) throw new Error('先选一个文件');
+    if (file.size > CFG.maxBytes) throw new Error('文件超过 20MB');
+    const base = $('api').value.trim().replace(/\/+$/, '');
+
+    const fileID = await upload(file);
+    say('已上传，fileID = ' + fileID);
+    $('raw').style.display = 'block';
+    $('raw').textContent = fileID;
+
+    say('提交解析…');
+    const r = await parse(fileID, file.name);
+
+    if (r.result) { render(r.result); return; }
+
+    say('长文档，已建任务 ' + r.taskId + '，开始轮询…');
+    const started = Date.now();
+    let delay = 1200;
+    while (Date.now() - started < 5 * 60 * 1000) {
+      await sleep(delay);
+      delay = Math.min(Math.round(delay * 1.4), 4000);
+      const t = await task(base, r.taskId);
+      say('任务状态：' + t.status + (t.chars ? ' · ' + t.chars + ' 字' : ''));
+      if (t.status === 'done') { render(t.result); return; }
+      if (t.status === 'error') throw new Error(t.error || '解析失败');
+    }
+    throw new Error('超过 5 分钟仍未完成');
+  } catch (e) {
+    say('');
+    $('raw').style.display = 'block';
+    $('raw').className = 'err';
+    $('raw').textContent = '❌ ' + (e.message || e);
+  } finally {
+    $('go').disabled = false;
+  }
+};
+</script>
+</body>
+</html>

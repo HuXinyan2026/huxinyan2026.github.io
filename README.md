@@ -1,208 +1,396 @@
-# 数字分身后端：EdgeOne Pages 边缘函数 · 部署指南
-
-本目录就是 EdgeOne Pages 项目根目录，只做一件事：把 DeepSeek 的流式接口代理出去，
-让前端页面在不暴露 `DEEPSEEK_API_KEY` 的前提下拿到 `text/event-stream`。
+# KnowSeq（知识检索）· CloudBase 迁移包
 
 ```
-edgeone-pages/
-└── functions/
-    └── api/
-        └── chat.js      →  路由 https://<你的域名>/api/chat   （POST）
+cloudbase/
+├── functions/knowseq/
+│   ├── index.js          ← 云函数：取文件 → 抽文本/OCR → DeepSeek → 知识树（同步 + 异步双通道）
+│   └── package.json      ← 依赖清单（pdf-parse / node-sdk / SCF / OCR）
+├── web/
+│   ├── knowseq-cloudbase.js  ← 前端接入层：上传云存储 + 调云函数 + 轮询（ESM，可被 Next/Vite 直接 import）
+│   └── example.html          ← 零依赖自测页：先跑通链路，再去改业务代码
+└── tests/
+    └── smoke.js          ← 本地冒烟测试（内存桩，30 条断言，不需要装依赖）
 ```
 
-> 目录名必须是 `functions/`（不是 `edge-functions/`），路由完全由文件名决定，
-> 大小写敏感：`functions/api/chat.js` 只匹配 `/api/chat`。
+环境：`late-gecko-d7g95fuete4927ecb`（下文用 `<ENV>` 代指）
 
 ---
 
-## 一、两种部署方式，先选一种
+## 0. 整体流程（先对齐认知）
 
-| 方式 | 前端在哪 | 前端里 `TWIN_API` 填什么 | 说明 |
-| --- | --- | --- | --- |
-| **A（推荐）** | 整站搬到 EdgeOne Pages | `'/api/chat'` | 同域，无跨域、无预检开销，国内访问最快 |
-| B | 留在 GitHub Pages | `'https://<项目>.edgeone.app/api/chat'` | 函数已开 CORS，跨域也能用 |
+```
+浏览器                          云函数 knowseq                    外部
+──────                          ───────────────                  ─────
+1. upload(云存储) ─────────────► 拿到 fileID
+2. POST /api/parse {fileID} ───► 下载文件 → 抽文本(pdf/txt)
+                                  ├─ 文本 ≤ 12000 字 → 调 DeepSeek → 直接返回知识树
+                                  └─ 文本更长 → 写库(status=queued) → 异步触发自己 → 立刻返回 taskId
+3. GET /api/task?id=xxx ───────► 读库返回 status/result（前端 1.2s→4s 退避轮询）
+                                                    ↘ DeepSeek /chat/completions（服务端持有 Key）
+```
 
-`index.html` 里对应的那几行：
+为什么这么设计：**HTTP 网关的同步请求要等函数跑完**，而 100 页 PDF 的抽文本 + 大模型生成很容易破 60s。
+所以「短任务直返、长任务进库 + 异步自调用（`InvocationType=Event`，函数超时可配到 900s）」，
+前端只认一个 taskId，轮询拿结果——彻底绕开超时。
+
+任务状态机：`pending → extracting → queued → running → thinking → done | error`
+
+---
+
+## 第一步：关于「鼠标点击翻页」
+
+我把 KnowSeq 源码翻了一遍（`components/` 17 个组件、`app/api/` 11 个路由、`lib/` 17 个模块）：
+
+- 全局监听只有两处，都是**键盘 Esc**：`components/Lightbox.tsx:19`、`components/Modal.tsx:38`
+- `Lightbox` 的 `onClick` 是「点遮罩关闭」，内容区都 `stopPropagation` 了，**不是翻页**
+- 全项目搜 `nextPage / setPage / 下一页` 只命中课件分页的**按钮**文案，没有「点空白翻页」
+
+**所以 KnowSeq 里没有这个逻辑。** 唯一存在「鼠标点一下页面就翻页」的是你的**个人主页**
+（`E:\个人主页\index.html`）——之前那个 `pointerup → DW.next(1)` 的翻页引擎。我已经按你的要求删掉了：
 
 ```js
-const TWIN_API = (function(){
-  return '/api/chat';          // 方式 A
-  // return 'https://xxx.edgeone.app/api/chat';   // 方式 B
-})();
+// 改前
+window.addEventListener('pointerup', e => {
+  if(Math.hypot(e.clientX - dX, e.clientY - dY) > 8) return;
+  if(performance.now() - dT > 700) return;
+  burst(e.clientX, e.clientY);
+  if(!isInteractive(e.target)) nextPage();     // ← 点空白就翻页
+});
+
+// 改后（只留点击流星特效）
+window.addEventListener('pointerup', e => {
+  if(Math.hypot(e.clientX - dX, e.clientY - dY) > 8) return;
+  if(performance.now() - dT > 700) return;
+  burst(e.clientX, e.clientY);                 // 不再翻页
+});
 ```
 
----
+同时删掉了随之无用的 `nextPage()`、`KEEP`、`isInteractive()`。备份：`index.backup-20261205-055850.html`。
 
-## 二、方式 A：整站部署到 EdgeOne Pages（推荐）
-
-1. **复制前端文件**：把 `E:\个人主页\index.html` 复制到本目录根下（与 `functions/` 同级）。
-2. 推到 GitHub：新建仓库（例如 `sindy-homepage`），提交 `index.html` + `functions/`。
-3. 打开 [EdgeOne 控制台](https://console.cloud.tencent.com/edgeone/pages) → **Pages → 创建项目 → 导入 Git 仓库**，
-   选中该仓库。
-4. 构建配置：
-   - **框架预设**：`无 / No Framework`（纯静态）
-   - **构建命令**：留空
-   - **输出目录**：`.`（仓库根目录）
-   - **根目录**：`/`
-5. 点 **开始部署**。完成后会拿到 `https://<hash>.edgeone.app` 之类的域名。
-6. 去 **设置 → 环境变量** 添加（见第四节），然后 **重新部署** 一次。
-7. 浏览器打开域名，滚到「数字分身」区块直接提问即可。
-
-如果暂时不想搬站，只把函数放上来也完全可以：本目录不部署任何静态文件时，
-访问 `/` 会 404，但 `/api/chat` 正常工作 —— 按方式 B 用即可。
+> 如果你说的是**另一个部署版本**（不是 `E:\deepwork\.deepworks\tmp\KnowSeq` 这套 Next.js 源码），
+> 在那个项目里按这三个关键词搜，10 秒就能定位，然后删掉那行调用即可：
+> `onClick` + `nextPage` / `setPage` / `scrollTo(0, pageY)`；或者搜 `wheel` / `pointerup` 找全局监听。
 
 ---
 
-## 三、方式 B：GitHub Pages + EdgeOne 只做代理
+## 第二步：前端接入（上传 + 调用 + 轮询）
 
-1. 在 EdgeOne Pages 新建一个项目，仓库里只放 `functions/api/chat.js`（可再放一个空白 `index.html`）。
-2. 部署完成后记下域名，例如 `https://sindy-twin.edgeone.app`。
-3. 回到 `E:\个人主页\index.html`，把 `TWIN_API` 改成：
+### 2.1 引入 SDK
 
-   ```js
-   return 'https://sindy-twin.edgeone.app/api/chat';
-   ```
+**方式 A：npm（推荐，你的 Next.js / Vite 项目直接用）**
 
-4. 推送 GitHub Pages。
-5. 如果还想限制"只允许我的站点调用"，在环境变量里加 `ALLOWED_ORIGINS`（见下节）。
-
----
-
-## 四、配置环境变量（关键一步）
-
-控制台路径：
-
-> Pages 项目 → **设置 / Settings** → **环境变量 / Environment Variables** → **添加**
-
-| 变量名 | 值 | 是否必填 | 说明 |
-| --- | --- | --- | --- |
-| `DEEPSEEK_API_KEY` | `sk-xxxxxxxx`（DeepSeek 平台创建） | ✅ 必填 | 建议勾选"加密 / Secret"，加完只显示掩码 |
-| `ALLOWED_ORIGINS` | `https://你的用户名.github.io` 或 `*` | 可选 | 逗号分隔多个；不填默认 `*` |
-
-要点：
-
-- 变量名必须一字不差：`DEEPSEEK_API_KEY`。
-- **改完环境变量一定要重新部署（Redeploy）**，边缘节点的旧实例不会自动读新值。
-- 环境变量只在函数里通过 `context.env.DEEPSEEK_API_KEY` 读取，永远不会下发到浏览器。
-- API Key 在 [DeepSeek 开放平台](https://platform.deepseek.com/api_keys) 创建；建议单独建一把
-  只用于这个站点的 Key，方便随时吊销。
-
----
-
-## 五、本地调试（可选，不用每次推到线上）
-
-```powershell
-npm i -g edgeone          # 安装 CLI
-cd E:\Deepseek\edgeone-pages
-edgeone pages init        # 已存在 functions/ 会跳过
-edgeone pages link        # 关联线上项目，自动拉取环境变量
-edgeone pages dev         # 起本地代理，默认 http://localhost:8088
+```bash
+npm i @cloudbase/js-sdk
 ```
-
-然后浏览器开 `http://localhost:8088/api/chat` 会返回 405 提示 —— 说明路由通了。
-前端调试时把 `TWIN_API` 临时改成 `http://localhost:8088/api/chat`。
-
----
-
-## 六、验证部署是否成功
-
-```powershell
-curl.exe -N -X POST "https://<你的域名>/api/chat" `
-  -H "Content-Type: application/json" `
-  -d '{\"messages\":[{\"role\":\"user\",\"content\":\"你是谁？\"}]}'
-```
-
-- ✅ 成功：屏幕上逐字滚出 `data: {"choices":[{"delta":{"content":"我..."}}]}` 这样的行，最后 `data: [DONE]`。
-- ❌ `{"error":"服务端未配置 DEEPSEEK_API_KEY"}` → 环境变量没配或没重新部署。
-- ❌ `{"error":"API Key 无效或已过期..."}` → Key 写错/被吊销。
-- ❌ `{"error":"模型名不被接受，检查 MODEL 常量"}` → 模型 ID 与账号权限不匹配。
-- ❌ 浏览器控制台报 CORS → `ALLOWED_ORIGINS` 没包含当前域名（或先填 `*` 排除法）。
-
----
-
-## 七、代码里的可调参数（`functions/api/chat.js` 顶部）
-
-| 常量 | 默认 | 说明 |
-| --- | --- | --- |
-| `MODEL` | `'deepseek-v4-pro'` | 模型 ID 由服务端固定，前端传什么都不作数 |
-| `THINKING` | `false` | 关掉思考模式 = 秒回、口语化；改成 `true` 会先输出思考再回答（更慢，且 `temperature` 失效） |
-| `MAX_TOKENS` | `400` | 输出上限，System Prompt 要求 2-4 句话，够用 |
-| `RATE_LIMIT` | `20 次 / 分钟 / IP` | 单实例内存限流，**重启即清零**，只能挡住最粗暴的刷 |
-
-> 真正的限流请在 **EdgeOne → 安全防护 / WAF → 速率限制** 里为 `/api/chat` 配一条规则
-> （例如 60 秒内单 IP 超过 30 次则拦截），并在 DeepSeek 平台设置消费上限/告警。
-
----
-
-## 八、安全清单（上线前逐条过一遍）
-
-- [ ] `index.html` 全文搜 `sk-`，确认没有任何 Key 残留。
-- [ ] Key 只存在于 EdgeOne 环境变量，且是"加密"类型。
-- [ ] `ALLOWED_ORIGINS` 收敛到自己的域名（不要长期留 `*`）。
-- [ ] WAF 速率限制已开，DeepSeek 账户已设预算告警。
-- [ ] System Prompt 里的边界话术已在页面上实测：问家庭隐私 / 政治敏感 / 评价同学，
-      回答必须统一是"这个问题超出了我的回答范围，我们换个话题吧。"
-
----
-
-## 九、字体与第三方资源（已全部本地化）
-
-### 现状
-
-| 资源 | 处理方式 | 体积 |
-| --- | --- | --- |
-| Space Grotesk 400/500/600/700 | **base64 内联**进 `index.html` 的 `<style id="fonts-local">`（Google 给的是可变字体，一份文件覆盖四个字重） | woff2 21.8 KB → base64 29.0 KB |
-| Archivo Black 400 | 同上 | woff2 18.2 KB → base64 24.2 KB |
-| Noto Sans SC 400/500/700/900 | **不再下载**，改用系统中文栈 | 0 |
-| `fonts.googleapis.com` / `fonts.gstatic.com` 的 preconnect + stylesheet | **已删除**（全文检索 0 处） | — |
-
-中文栈现在是：
-
-```css
---font-zh:'PingFang SC','Hiragino Sans GB','HarmonyOS Sans SC','MiSans',
-          'Source Han Sans SC','Noto Sans SC','Microsoft YaHei','WenQuanYi Micro Hei',sans-serif;
-```
-
-> 为什么不做 Noto Sans SC 内联：它要 4 个字重、每个字重全量 CJK 是 MB 级体积，
-> 内联会让单文件涨到 10 MB 以上。而 Google 字体在国内本来就连不上，
-> 访客实际看到的**一直是系统中文黑体**，改成显式系统栈后视觉零变化。
-
-### 备用方案：外部 CSS + 同域字体文件
-
-`fonts-inline.css` 和 `fonts/*.woff2` 是同一份数据的另一种组织形式。若你更想用外部文件
-（可缓存、HTML 更小），把 `index.html` 里的：
-
-```html
-<style id="fonts-local"> …（约 54 KB base64）… </style>
-```
-
-换成：
-
-```html
-<link rel="stylesheet" href="fonts-inline.css">
-```
-
-两者都是同域请求，国内速度没问题；注意 **不要**再指回 Google 的 URL。
-
-### 加载页不再可能卡死
-
-原故障的机理是：`<link rel="stylesheet">` 指向 Google 时连接被 reset，样式表长期处于
-"pending" 状态，而**内联脚本会被未完成的样式表阻塞执行**，于是进度条逻辑一行都没跑，
-永远停在 `LOADING 0%`。
-
-除了删掉外链，`index.html` 里还加了两道保险：
 
 ```js
-function finishBoot(){ /* 幂等收尾：进度条 100% → 淡出遮罩 → 启动首屏动画 */ }
-setTimeout(finishBoot, 3000);                                    // rAF 被挂起 / 任何资源拖住
-window.addEventListener('load', () => setTimeout(finishBoot, 1200)); // load 之后再补一刀
+import cloudbase from '@cloudbase/js-sdk';
+
+const app = cloudbase.init({
+  env: 'late-gecko-d7g95fuete4927ecb',
+  region: 'ap-shanghai',                 // ⚠️ 必须和控制台「环境 → 地域」一致
+  accessKey: 'YOUR_PUBLISHABLE_KEY',     // 控制台 → API Key 配置（可公开，非密钥）
+  timeout: 20000,
+});
 ```
 
-### 仍存在的境外地址（非 CDN，供你决策）
+**方式 B：纯 HTML 用 CDN 全量包**（腾讯自己的域名，国内可达）
 
-`index.html` 里只剩一个境外域名：反馈表用的 **Supabase**（`https://keqiguxullmbowpgzyji.supabase.co`）。
-国内访问可能慢甚至超时，但它是表单提交而非渲染依赖，**不会阻塞页面加载**，
-失败时页面会自动给出"发邮件到 ancientmoo8@qq.com"的兜底链接。
+```html
+<script src="https://static.cloudbase.net/cloudbase-js-sdk/3.11.2/cloudbase.full.js"></script>
+<script>
+  const app = cloudbase.init({ env: 'late-gecko-d7g95fuete4927ecb', accessKey: 'YOUR_PUBLISHABLE_KEY' });
+</script>
+```
 
-要彻底国产化，可以再来一个 EdgeOne 函数 `functions/api/feedback.js` 把写入转发给 Supabase
-（前端改成 POST `/api/feedback`），需要的话我直接加。
+> `Publishable Key` 不是 SecretKey：它只代表「匿名角色」，可以放在前端。
+> 但它 **只能生成一次、长期有效、不能删除**，生成后请立刻保存。
+
+### 2.2 上传到云存储拿 fileID
+
+```js
+const storage = app.storage.from();              // v3 传统模式：内置云存储
+const cloudPath = `knowseq/20261205/${Date.now()}-${file.name}`;
+
+const { data, error } = await storage.upload(cloudPath, file, {
+  contentType: file.type || 'application/octet-stream',
+});
+if (error) throw new Error(error.message);
+
+const fileID = data.id;        // ← cloud://xxx.xxx/knowseq/.../xxx.pdf
+```
+
+v2 老写法（能用，但新代码建议用上面的）：
+
+```js
+const { fileID } = await app.uploadFile({ cloudPath, filePath: file });
+```
+
+> 传统 `upload()` 没有进度回调（单请求）。要真实进度条得走 `createSignedUploadUrl()` + XHR，
+> 或者改用 PG 模式的 `uploadResumable({onProgress})`。示例页里用的是「上传中…」的定性提示。
+
+### 2.3 调云函数 + 同步返回 / 异步轮询
+
+```js
+// 提交
+const res = await fetch('/api/parse', {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify({ fileID, fileName: file.name, mode: 'auto' }),
+});
+const data = await res.json();
+if (data.ok === false) throw new Error(data.error);
+
+// ① 短任务：直接就有结果
+if (data.result) return data.result;
+
+// ② 长任务：拿 taskId 轮询（1.2s 起，×1.4 退避，封顶 4s，最长 5 分钟）
+let delay = 1200;
+const started = Date.now();
+while (Date.now() - started < 5 * 60 * 1000) {
+  await new Promise(r => setTimeout(r, delay));
+  delay = Math.min(Math.round(delay * 1.4), 4000);
+
+  const t = await (await fetch(`/api/task?id=${data.taskId}`)).json();
+  if (t.status === 'done') return t.result;
+  if (t.status === 'error') throw new Error(t.error);
+}
+throw new Error('解析超时');
+```
+
+轮询间隔为什么这么定：抽文本 + 大模型首 token 一般 3–10s，1.2s 起步能在 5s 内就拿到第一次结果；
+随任务变久逐步退避到 4s，避免 30 次/分钟的无效请求打满 HTTP 网关限频。
+
+**上面全部封装好了**：`web/knowseq-cloudbase.js` 导出 `uploadToCloud / parseFile / getTask / waitForTask / runPipeline`，
+一行搞定：
+
+```js
+import { runPipeline, CLOUD } from '@/lib/knowseq-cloudbase';
+
+CLOUD.publishableKey = 'YOUR_PUBLISHABLE_KEY';   // 或直接改文件里的常量
+
+const tree = await runPipeline(file, {
+  onStep: ({ phase, task }) => {
+    // uploading → uploaded → parsing → queued → running/thinking → done
+    setStatus(phase);
+  },
+});
+```
+
+Next.js 里注意两点：这个模块只能在**客户端组件**里 import（`'use client'`）；并且要关掉 API 路由做纯静态导出时，
+`next.config.mjs` 加 `output: 'export'`，把 `app/api/**` 删掉/移出构建。
+
+### 2.4 先自测再改业务代码
+
+`web/example.html` 是个纯静态自测页：填 Publishable Key → 选文件 → 点开始，会打印每一步状态和最终知识树。
+建议先把它传到静态托管跑通，再去改 KnowSeq 的业务组件。
+
+---
+
+## 第三步：云函数部署
+
+### 3.1 依赖
+
+`functions/knowseq/package.json` 已写好：
+
+| 包 | 作用 | 必需 |
+| --- | --- | --- |
+| `@cloudbase/node-sdk` | 云存储 `downloadFile` + 云数据库 `database()` | ✅ |
+| `pdf-parse@1.1.1` | PDF 抽文字（`require('pdf-parse/lib/pdf-parse.js')` 绕过它的调试分支） | ✅ |
+| `tencentcloud-sdk-nodejs-scf` | 异步自调用 `Invoke({InvocationType:'Event'})` | ✅（缺了会自动降级同步） |
+| `tencentcloud-sdk-nodejs-ocr` | 图片 OCR（`GeneralAccurateOCR`） | 可选（缺了图片任务会返回提示） |
+
+代码里对 OCR / SCF 两个包都做了 `try{ require }catch{}`，**少装哪个都能正常启动**，只是对应能力降级。
+
+> 想换 OCR 方案：也可以把图片先交给大模型视觉能力，但 `deepseek-v4-pro` 不支持 Vision
+> （`deepseek-flash` 支持）。所以这里用腾讯云 OCR，一次调用约 0.0x 元，走内网。
+
+### 3.2 上传代码（三种方式，任选）
+
+**A. 控制台 zip 上传（最稳）**
+
+```bash
+cd cloudbase/functions/knowseq
+npm install --omit=dev        # 生成 node_modules（Node 18 环境，x64 Linux 依赖无二进制风险）
+# 把 index.js / package.json / package-lock.json / node_modules 打成 zip
+```
+然后：控制台 → 云函数 → 新建/上传函数 → 选 zip → 运行环境 **Nodejs18.15**。
+
+**B. CLI**
+
+```bash
+npm i -g @cloudbase/cli
+tcb login
+tcb fn deploy knowseq --dir ./cloudbase/functions/knowseq
+```
+
+**C. 在线编辑器**：只适合先跑通（`node_modules` 装不了 `pdf-parse`，PDF 会失败；txt/图片路径可用）。
+
+### 3.3 ⚠️ 函数类型必须是「普通事件函数」
+
+云开发控制台建函数时有两种形态：
+
+| 类型 | 运行环境注入 `TENCENTCLOUD_SECRETID/KEY` | 本项目 |
+| --- | --- | --- |
+| **普通事件函数**（默认） | ✅ 有（临时密钥） | **用这个** |
+| Web 函数（HTTP 服务，监听端口） | ❌ **不注入** | 不要用 |
+
+官方文档明确写了：Web 云函数里 SDK 会报 `getCredential failed / secretId or secretKey not found`。
+本函数依赖「事件函数 + HTTP 网关路由」这套组合，别选错。
+
+### 3.4 建议的函数参数
+
+| 项 | 建议值 | 原因 |
+| --- | --- | --- |
+| 运行环境 | Nodejs18.15 / Nodejs20 | 代码用了全局 `fetch` 与 `crypto.randomUUID()` |
+| 内存 | 512 MB（PDF 大文件给 1024 MB） | pdf-parse 吃内存 |
+| 超时时间 | **300 s** | 同步路径 + 异步 worker 共用这一个配置 |
+
+---
+
+## 第四步：控制台配置（这四件事，照做即可）
+
+### 4.1 HTTP 网关：给云函数开公网访问
+
+入口：<https://tcb.cloud.tencent.com/dev?#/env/http-access>（2026 年 6 月起「HTTP 访问服务」已改名 **HTTP 网关**）
+
+1. **路由管理 → 新建**
+   - 域名：先选「默认域名」（形如 `<ENV>.ap-shanghai.app.tcloudbase.com`）
+   - 触发路径：`/api`
+   - 关联资源类型：**云函数**
+   - 具体实例：`knowseq`
+   - 版本：`$LATEST`
+2. **跨域设置**：把静态托管的域名加进白名单（如果前端和网关同域可跳过）
+   - 若前后端同域（推荐）：再建一条路由，域名选**静态托管的域名**、路径 `/api`，这样浏览器请求 `/api/parse` 就是同源，无 CORS
+3. **公网访问控制**：环境级开关，确认是「开启」状态（在「访问来源控制」里）
+4. 验证：浏览器直接打开 `https://<域名>/api/parse`，返回：
+
+```json
+{"ok":true,"service":"knowseq","status":"alive","model":"deepseek-v4-pro", ...}
+```
+
+> 默认域名只用于开发测试，浏览器直连会出现「访问提示中间页」，**生产环境要绑已备案的自定义域名**。
+
+### 4.2 超时时间
+
+控制台 → 云函数 → `knowseq` → **函数配置**（有的版本叫「版本与配置」）→ 超时时间：
+
+- 范围 **1 ~ 900 秒**，默认 3 秒（太短，PDF 一定超时）
+- 本项目设 **300 秒**：短任务几秒返回；长任务在异步 worker 里有 300s 预算，够处理 100+ 页
+- 内存顺手调到 512 MB
+
+改完点「保存」并**重新部署一次**才生效。
+
+### 4.3 环境变量 `DEEPSEEK_API_KEY`
+
+控制台 → 云函数 → `knowseq` → **函数配置 → 环境变量 → 新增**：
+
+| Key | Value | 说明 |
+| --- | --- | --- |
+| `DEEPSEEK_API_KEY` | `sk-xxxxxxxx` | 必填，勾选「加密」 |
+| `DEEPSEEK_MODEL` | `deepseek-v4-pro` | 选填 |
+| `SYNC_TEXT_LIMIT` | `12000` | 选填，≤ 该字数同步返回 |
+| `MAX_FILE_BYTES` | `20971520` | 选填，20MB |
+| `SCF_FUNCTION_NAME` | `knowseq` | 选填，异步自调用用；函数名不一致时必须改 |
+| `TCB_REGION` | `ap-shanghai` | 选填，和环境地域一致 |
+
+**改完必须重新部署**，旧实例不会读新变量。
+
+> 🔴 两个提醒：
+> 1. 你贴给我的那个 Key 是 **UUID 形式**（`xxxxxxxx-xxxx-...`），而 **DeepSeek 的 Key 是 `sk-` 开头**。
+>    如果调用返回 401，去 <https://platform.deepseek.com/api_keys> 重新生成一把。
+> 2. 那把 Key 已经出现在聊天记录里，**建议直接吊销重发**，只配进环境变量（本仓库任何文件里都没有它）。
+
+### 4.4 云存储安全规则（允许上传 + 限制大小）
+
+控制台 → 云存储 → **权限设置 → 自定义安全规则**：
+
+```json
+{
+  "read": "auth != null",
+  "write": "auth != null && resource.size <= 20971520 && /^knowseq\\//.test(resource.path)"
+}
+```
+
+含义：登录态（Publishable Key 即匿名角色，`auth != null` 成立）可读写；单文件 ≤ 20MB；
+只允许写 `knowseq/` 目录。
+
+三点注意：
+
+1. 改完规则 **1–3 分钟**才生效。
+2. 安全规则**不支持取反**，所以只能白名单式列出目录（上面用 `^knowseq\/`）。
+3. 如果控制台提示 `resource.size` 不被识别（部分老环境），退化成：
+
+```json
+{ "read": "auth != null", "write": "auth != null && /^knowseq\\//.test(resource.path)" }
+```
+
+   真正的体积兜底在云函数里：`index.js` 的 `MAX_FILE_BYTES` 会在下载后二次校验，超限直接 413。
+
+另外，v3 SDK 走的是云存储 HTTP API，去 **身份认证 → 权限控制 → 策略管理** 确认
+`StoragesHttpApiAllow` 对「注册用户 / 匿名」是放开的，否则前端上传会 403。
+
+### 4.5 云数据库集合
+
+新建集合 `knowseq_tasks`（本函数会自动写入，但集合要先存在）：
+
+- 权限：**仅管理端可读写**（`{"read": false, "write": false}`）——前端一律通过云函数访问，不直连数据库
+- 建议加个 TTL/定时清理：任务表会把知识树 JSON 一起存进去，长期不清理会涨。可以加一个每天跑一次的
+  定时触发器云函数删掉 7 天前的记录（需要的话我给你写）。
+
+---
+
+## 安全与成本
+
+- **Key**：只在云函数环境变量里，前端只有 Publishable Key。前端代码里搜 `sk-` 应该为 0。
+- **限频**：HTTP 网关 → 路由 → 限频设置，建议 `/api/parse` 单 IP 5 次/分钟、总 QPS 20。
+- **文件**：默认不删上传的原文件（需要保留原件复核）。想省存储就在 `processTask` 成功后加
+  `app.deleteFile({ fileList: [task.fileID] })`。
+- **成本**：主要就是 DeepSeek token。20 页 PDF ≈ 1.2 万字 ≈ 一次 1.5 万 token 输入 + 3 千输出，
+  `deepseek-v4-pro` 峰时约 1.32 美元/百万输入 token，也就是**一次几分钱**。云函数调用与存储基本可忽略。
+
+---
+
+## 排错对照表
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 前端上传 403 / `Permission denied` | 存储安全规则或 `StoragesHttpApiAllow` 策略 | 见 4.4 |
+| 云函数报 `getCredential failed` | 建成了 **Web 函数** | 重建为普通事件函数（3.3） |
+| 打开 `/api/parse` 返回 404 无路由 | HTTP 网关没配路由，或路径不是前缀 | 路径配 `/api`（前缀匹配，`/api/parse` 会命中） |
+| 返回 500「缺少 DEEPSEEK_API_KEY」 | 环境变量没配 / 没重新部署 | 4.3 |
+| 返回 401（API Key 无效） | Key 写错或不是 `sk-` 开头 | 重新生成 |
+| 返回 422「PDF 没有可提取的文字」 | 扫描件 | 改用图片走 OCR |
+| 返回 422「OCR 没有识别出文字」 | 没装 `tencentcloud-sdk-nodejs-ocr` 或没权限 | `npm i` 后重传，或换图片更清晰的版本 |
+| 返回 502「大模型没有返回合法 JSON」 | 输出被 max_tokens 截断 | 调小 `SYNC_TEXT_LIMIT`，或把 `maxTokens` 调大 |
+| 前端一直 `queued` 不动 | 异步自调用失败（缺 SCF 包/权限） | 看函数日志里的 `异步触发失败`；也可用兜底：`POST /api/parse {taskId, run:true}` 手动驱动 |
+| 前端 CORS 报错 | 跨域白名单没加 / 路由没开跨域 | 4.1 第 2 点 |
+
+---
+
+## 本地自测
+
+```bash
+node tests/smoke.js
+```
+
+用内存版 `@cloudbase/node-sdk` 桩 + `fetch` 桩，覆盖 30 条断言：健康检查、OPTIONS 预检、
+fileID 校验、文件不存在、短文本同步返回、任务查询、404、不支持类型、长文本分片 + 降级、
+worker 入口、worker 失败回写、缺 Key 文案。**改完代码先跑它**，能挡掉大部分低级错误。
+
+```bash
+node -e "require('./functions/knowseq/index.js')"   # 需要先 npm i
+```
+
+---
+
+## 上线验证清单
+
+- [ ] `/api/parse` 直接打开返回 `"status":"alive"`
+- [ ] 用 `web/example.html` 传一个 5 页 PDF → 几秒内出知识树（同步通道）
+- [ ] 传一个 50 页 PDF → 返回 taskId，前端轮询 → 最终 done（异步通道）
+- [ ] 传一张截图 → OCR 出文字 → 知识树
+- [ ] 传一个 25MB 文件 → 前端拦下 / 云函数返回 413（不是白屏）
+- [ ] 云函数日志里没有 `getCredential failed`
+- [ ] 前端 bundle 里搜 `sk-` → 0 处
+- [ ] 任务表 `knowseq_tasks` 里有 `status: done` 的记录

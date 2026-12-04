@@ -1,0 +1,19 @@
+{
+  "name": "knowseq",
+  "version": "1.0.0",
+  "private": true,
+  "description": "KnowSeq（知识检索）· CloudBase 云函数：云存储取文件 → 抽文本/OCR → DeepSeek 生成知识树（短任务同步、长任务异步轮询）",
+  "main": "index.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@cloudbase/node-sdk": "^3.0.0",
+    "pdf-parse": "^1.1.1",
+    "tencentcloud-sdk-nodejs-scf": "^4.0.0",
+    "tencentcloud-sdk-nodejs-ocr": "^4.0.0"
+  },
+  "scripts": {
+    "test": "node -e \"require('./index.js'); console.log('index.js 语法 OK')\""
+  }
+}
