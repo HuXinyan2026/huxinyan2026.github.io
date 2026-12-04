@@ -1722,7 +1722,7 @@
     }, { passive:true });
   })();
 
-  /* ===== 立体箭头光标 + 星球拖尾 + 点击流星爆炸 + 点击切页 ===== */
+  /* ===== 立体箭头光标 + 星球拖尾 + 点击流星爆炸（已移除点击翻页） ===== */
   (function cursorFX(){
     const cur = document.getElementById('cursor');
     const tc = document.getElementById('trail');
@@ -1750,13 +1750,6 @@
     const meteors = [];
     const MHUE = ['255,230,0','255,45,111','255,255,255'];
 
-    // 点击切页（统一走换页引擎：流星划过 + 字体弹出）
-    function nextPage(){ DW.next(1); }
-    // 注意：不排除 .orbit-stage / .ic-item —— 星球页也要能点击翻页，
-    // 拖动与长按已由下面的 >8px / >700ms 判定拦截，不会误触。
-    const KEEP = 'a,button,.proj-row,.mail-chip,.topbar,input,textarea';
-    function isInteractive(t){ return !!(t && t.closest && t.closest(KEEP)); }
-
     if(fine){
       window.addEventListener('mousemove', e => { mx = e.clientX; my = e.clientY; });
       document.addEventListener('mouseleave', () => { if(cur) cur.classList.add('hide'); setFx(null); });
@@ -1771,7 +1764,7 @@
       });
     }
 
-    // 点击：流星爆炸（任意位置）+ 切到下一段（避开交互元素）
+    // 点击：只在原地炸一颗流星（不再翻页）
     let dX = 0, dY = 0, dT = 0;
     window.addEventListener('pointerdown', e => { dX = e.clientX; dY = e.clientY; dT = performance.now(); });
     window.addEventListener('pointerup', e => {
@@ -1779,7 +1772,6 @@
       if(performance.now() - dT > 700) return;                    // 长按不算点击
       mx = e.clientX; my = e.clientY;
       burst(e.clientX, e.clientY);
-      if(!isInteractive(e.target)) nextPage();
     });
 
     function burst(x, y){
