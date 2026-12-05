@@ -678,7 +678,7 @@
   footer a{border-bottom:2px solid var(--ink)}
   footer a:hover{background:var(--yellow)}
 
-  /* ============ 反馈问卷页（Supabase 提交） ============ */
+  /* ============ 反馈问卷页（CloudBase 数据库提交） ============ */
   /* ============ P.05 数字分身聊天区 ============ */
   .twin{
     padding:100px 40px 96px;position:relative;z-index:1;
@@ -1261,7 +1261,7 @@
     </div>
   </section>
 
-  <!-- 反馈问卷（Supabase 提交） -->
+  <!-- 反馈问卷（写入 CloudBase 数据库） -->
   <section class="fb page-section" id="feedback">
     <div class="page-tag">P.06</div>
     <div class="fb-head">
@@ -1330,7 +1330,7 @@
   const PROJECTS = [
     { num:'01', en:'homepage', zh:'个人主页', cat:'前端 × 编程' },
     { num:'02', en:'KnowSeq',  zh:'知识检索', cat:'AI 辅助',
-      href:'https://knowseq-dp4lf7lwwmfq.edgeone.run/' }
+      href:'https://knowseq-late-gecko-d7g95fuete4927ecb.webapps.tcloudbase.com/' }
   ];
 
   /* ===== Sindy 飘逸签名路径 ===== */
@@ -2356,17 +2356,49 @@
     rows.forEach(r => ro.observe(r));
   })();
 
-  /* ===== 反馈问卷：提交到 Supabase（publishable key 可公开，写入权限由 RLS 控制） ===== */
+  /* ===== 反馈问卷：写入 CloudBase 数据库（Publishable Key 是公开的匿名凭证，写权限由安全规则控制） ===== */
   (function feedback(){
     const form = document.getElementById('fbForm');
     if(!form) return;
 
+    /* 反馈写入 CloudBase 数据库（前端直连，用 Publishable Key 的匿名角色）
+       控制台需准备：① 建集合 feedback  ② 权限设置 → 自定义规则 {"read": false, "write": "auth != null"}
+       （原来的 Supabase 项目域名已 NXDOMAIN，永久不可用，故整体迁到 CloudBase） */
     const CFG = {
-      url:    'https://keqiguxullmbowpgzyji.supabase.co',
-      key:    'sb_publishable_h85zLbUNQv_DSMBQx9JirA_QP-lwUwA',
-      table:  'feedback',
-      mailto: 'ancientmoo8@qq.com'
+      env:        'late-gecko-d7g95fuete4927ecb',
+      region:     'ap-shanghai',
+      key:        'eyJhbGciOiJSUzI1NiIsImtpZCI6IjQ2NGM4MzI0LTJkY2YtNDZhMi05YjAxLTc0ZjRkNjE1MGM1MCJ9.eyJpc3MiOiJodHRwczovL2xhdGUtZ2Vja28tZDdnOTVmdWV0ZTQ5MjdlY2IuYXAtc2hhbmdoYWkudGNiLWFwaS50ZW5jZW50Y2xvdWRhcGkuY29tIiwic3ViIjoiYW5vbiIsImF1ZCI6ImxhdGUtZ2Vja28tZDdnOTVmdWV0ZTQ5MjdlY2IiLCJleHAiOjQxMDAxMDY5NTAsImlhdCI6MTc5NjQyMzc1MCwibm9uY2UiOiJ3amE2R3ZRQlFWcS1UaEdhcmtKdUVRIiwiYXRfaGFzaCI6IndqYTZHdlFCUVZxLVRoR2Fya0p1RVEiLCJuYW1lIjoiQW5vbnltb3VzIiwic2NvcGUiOiJhbm9ueW1vdXMiLCJwcm9qZWN0X2lkIjoibGF0ZS1nZWNrby1kN2c5NWZ1ZXRlNDkyN2VjYiIsIm1ldGEiOnsicGxhdGZvcm0iOiJQdWJsaXNoYWJsZUtleSJ9LCJyb2xlIjoiYW5vbiIsImlzX2Fub255bW91cyI6dHJ1ZSwiYXBwX21ldGFkYXRhIjp7InByb3ZpZGVyIjoiYW5vbnltb3VzIiwicHJvdmlkZXJzIjpbImFub255bW91cyJdfSwidXNlcl9tZXRhZGF0YSI6eyJuYW1lIjoiQW5vbnltb3VzIn0sInVzZXJfdHlwZSI6IiIsImNsaWVudF90eXBlIjoiY2xpZW50X3VzZXIiLCJpc19zeXN0ZW1fYWRtaW4iOmZhbHNlfQ.Sy9CSMVha-B9OMkjlo3EGr4120mW2oaY0YSQN_IOX0zvbSBpxCUqFps2iCUfbP5yQBTnrIPast2PVLOBGF6zxh51flNiB757iCWg8uyZa4vCQzSll2iluGeCyiOUCHzB9So5fO7Oh1qtQOsTVFU8DyrEedPyUxpa9YMvX2tsjMzTNBLl89ggBeO049QLaFMr_W4WcCZYbdDWXyK4ULvW5g7N4pmM92SGJUNRt6mr0tpETvwmP5FVrH2yXUoAXW97XP6o9tq7x9Z5p5TcfoEUApqBHY_iOSIUZPZpVHIhPVv_WHnHqJpzQrpLFCYlAMT_m3mtWHOGj8ARuQvkh9Z1Ng',
+      collection: 'feedback',
+      mailto:     'ancientmoo8@qq.com',
+      sdk:        'https://static.cloudbase.net/cloudbase-js-sdk/3.11.2/cloudbase.full.js'
     };
+
+    /* CloudBase SDK 懒加载：只有点"发送反馈"时才下载，不拖慢首屏 */
+    let sdkPromise = null;
+    function loadSDK(){
+      if(window.cloudbase) return Promise.resolve(window.cloudbase);
+      if(sdkPromise) return sdkPromise;
+      sdkPromise = new Promise(function(resolve, reject){
+        const sc = document.createElement('script');
+        sc.src = CFG.sdk;
+        sc.async = true;
+        sc.onload = function(){
+          if(window.cloudbase) resolve(window.cloudbase);
+          else { sdkPromise = null; reject(new Error('CloudBase SDK 已下载但不可用')); }
+        };
+        sc.onerror = function(){ sdkPromise = null; reject(new Error('CloudBase SDK 下载失败')); };
+        document.head.appendChild(sc);
+      });
+      return sdkPromise;
+    }
+
+    function writeFeedback(data){
+      return loadSDK().then(function(cb){
+        const app = cb.init({ env: CFG.env, region: CFG.region, accessKey: CFG.key, timeout: 20000 });
+        if(!app.database) throw new Error('当前环境不支持文档型数据库（database is not a function）');
+        return app.database().collection(CFG.collection).add(data);
+      });
+    }
 
     const send  = document.getElementById('fbSend');
     const msg   = document.getElementById('fbMsg');
@@ -2452,48 +2484,29 @@
       busy = true; send.disabled = true;
       setLabel('发送中…');
 
-      // 统一的写入封装：POST 到 Supabase REST（/rest/v1/表名）
-      function post(payload){
-        return fetch(CFG.url + '/rest/v1/' + CFG.table, {
-          method: 'POST',
-          headers: {
-            'apikey': CFG.key,
-            'Authorization': 'Bearer ' + CFG.key,
-            'Content-Type': 'application/json',
-            'Prefer': 'return=minimal'
-          },
-          body: JSON.stringify(payload)
-        });
-      }
-
-      // 线上表结构（已实测）：name / email / message —— 类型并进正文开头
-      post({ name:name, email:(mail || null), message:'【' + ftype + '】' + text })
-        .then(function(r){
-          if(r.ok) return true;
-          return r.text().then(function(b){
-            var raw = String(b || '');
-            // 若将来表结构改成 user_name / user_email / feedback_type / content，自动降级重试一次
-            if(/42703|PGRST204|does not exist|Could not find/i.test(raw)){
-              return post({ user_name:name, user_email:(mail || null), feedback_type:ftype, content:text })
-                .then(function(r2){
-                  if(r2.ok) return true;
-                  return r2.text().then(function(b2){ throw new Error(r2.status + ' ' + String(b2 || '').slice(0,140)); });
-                });
-            }
-            throw new Error(r.status + ' ' + raw.slice(0,140));
-          });
-        })
+      // 写入 CloudBase 数据库集合 feedback
+      writeFeedback({
+        name:      name,
+        email:     mail || '',
+        type:      ftype,
+        message:   text,
+        source:    'homepage',
+        ua:        String(navigator.userAgent || '').slice(0, 180),
+        createdAt: Date.now()
+      })
         .then(function(){ ok(); })
         .catch(function(err){
           setLabel('发送反馈');
           msg.className = 'fb-msg err';
           var em = String(err.message || err);
-          var hint = /failed to fetch|networkerror|load failed|network request failed/i.test(em)
-            ? '（网络请求被当前预览面板/内嵌窗口拦截了：请用 Chrome、Edge 等浏览器直接打开本页，或部署到线上后再提交）'
-            : (/42501|row-level security|permission denied/i.test(em)
-               ? '（feedback 表没有放开匿名写入权限：需要为 anon 建 INSERT 策略）'
-               : (/404|PGRST205|relation .* does not exist|schema cache|PGRST204/i.test(em)
-                  ? '（feedback 表的字段对不上，应为 name / email / message）' : ''));
+          var hint = /permission|denied|403|security rule|UNAUTHORIZED|not authorized/i.test(em)
+            ? '（集合 feedback 没放开"创建"权限：控制台 → 数据库 → feedback → 权限设置 → 自定义规则 {"read": false, "write": "auth != null"}）'
+            : (/not exist|collection|DATABASE_COLLECTION_NOT_EXIST|Cannot find/i.test(em)
+               ? '（还没建 feedback 集合：控制台 → 数据库 → 新建集合 feedback）'
+               : (/SDK 下载失败|SDK 已下载|Failed to fetch|NetworkError|load failed/i.test(em)
+                  ? '（CloudBase 的 SDK 没加载成功：检查网络，或刷新后重试）'
+                  : (/database is not a function/i.test(em)
+                     ? '（这个环境是 PostgreSQL 模式，前端直写文档库不可用，需要改用一个云函数来入库）' : '')));
           msg.textContent = '提交失败（' + em + '）' + hint + '。也可以直接发邮件到 ';
           const a = document.createElement('a');
           a.href = 'mailto:' + CFG.mailto + '?subject=' + encodeURIComponent('作品集反馈 · ' + ftype)
